@@ -307,6 +307,8 @@ async def _serve_app(args: argparse.Namespace) -> int:
 
     if os.environ.get("FISH_GUI_RESTART") == "systemd":
         def request_restart() -> None:
+            if stop_event.is_set():
+                return
             app.gui_app.state.restarting = True
             if app._uvicorn_server is not None:
                 # Bound the drain time of long-lived SSE connections.

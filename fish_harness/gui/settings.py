@@ -7,7 +7,6 @@ import secrets
 import tempfile
 from pathlib import Path
 
-import tomlkit
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import AnyHttpUrl
@@ -27,15 +26,19 @@ def authorize(request: Request, token: str) -> None:
 
 
 def replace_file(path: Path, data: bytes, before: bytes) -> None:
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp = Path(f.name)
+    tmp = None
     try:
-        tmp.write_bytes(data)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
         if path.read_bytes() != before:
             raise HTTPException(409, "配置已变化，请重新读取")
         os.replace(tmp, path)
     finally:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def register_settings(app: FastAPI, config: HarnessConfig) -> None:
@@ -44,6 +47,11 @@ def register_settings(app: FastAPI, config: HarnessConfig) -> None:
     if not path or len(token) < 32 or config.gui_host not in ("127.0.0.1", "::1", "localhost"):
         return
 
+    # An in-place upgrade without refreshed dependencies must still start the GUI.
+    import tomlkit
+    from tomlkit.exceptions import TOMLKitError
+
+    app.state.settings_enabled = True
     instance = secrets.token_hex(12)
     pending = False
 
@@ -87,10 +95,20 @@ def register_settings(app: FastAPI, config: HarnessConfig) -> None:
                     raise HTTPException(409, "配置已变化，请重新读取")
                 if set(body) != {"model", "base_url", "api_key", "persona_core"}:
                     raise ValueError
+                # Validate raw strings before strip() can hide a trailing control character.
+                for name, limit in (("model", 256), ("base_url", 2048), ("api_key", 4096)):
+                    value = body[name]
+                    if not isinstance(value, str) or len(value) > limit or not value.isprintable():
+                        raise HTTPException(422, f"{name} 须为单行可打印文本，最多 {limit} 字符")
+                raw = body["persona_core"]
+                if not isinstance(raw, str) or any(
+                    (ord(ch) < 32 and ch not in "\n\t") or ord(ch) == 127 for ch in raw
+                ):
+                    raise HTTPException(422, "人格含非法控制字符，仅支持换行和制表符")
                 model = body["model"].strip()
                 url = body["base_url"].strip()
                 key = body["api_key"].strip()
-                persona = body["persona_core"].strip()
+                persona = raw.strip()
                 if not model or not 20 <= len(persona) <= 8192 or not url:
                     raise ValueError
                 if key and (not key.isascii() or not key.isprintable()):
@@ -120,12 +138,12 @@ def register_settings(app: FastAPI, config: HarnessConfig) -> None:
                 "revision": hashlib.sha256(original).hexdigest(),
                 "model": cfg.chat.model,
                 "base_url": cfg.chat.base_url,
-                "persona_core": doc.get("bot", {}).get("persona_core", cfg.persona_core),
+                "persona_core": doc.get("bot", {}).get("persona_core") or cfg.persona_core,
                 "has_key": cfg.chat.has_key,
             }, headers={"Cache-Control": "no-store"})
         except HTTPException:
             raise
         except OSError:
             raise HTTPException(500, "无法读写配置文件") from None
-        except (ValueError, TypeError, KeyError, AttributeError):
+        except (TOMLKitError, ValueError, TypeError, KeyError, AttributeError):
             raise HTTPException(422, "配置格式错误，未保存") from None

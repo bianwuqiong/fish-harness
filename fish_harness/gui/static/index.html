@@ -291,6 +291,8 @@
       border-color: rgba(251, 113, 133, 0.45);
     }
 
+    [hidden] { display: none !important; }
+
     .btn {
       display: inline-flex;
       align-items: center;
@@ -1197,7 +1199,7 @@
           </div>
         </div>
 
-        <details class="card" style="margin-bottom:16px" id="chat-edit">
+        <details class="card" style="margin-bottom:16px" id="chat-edit" hidden>
           <summary style="cursor:pointer">聊天模型与人格 · 下次启动生效</summary>
           <p class="page-desc">仅限本机或 SSH 隧道。需在服务进程中设置 FISH_GUI_EDIT_TOKEN。</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -1208,10 +1210,10 @@
           </div>
           <div id="edit-fields" hidden>
             <div style="display:grid;gap:10px;margin:14px 0">
-              <label>模型名称 <input class="input" style="width:100%" id="edit-model"></label>
-              <label>API Base URL <input class="input" style="width:100%" id="edit-base_url"></label>
+              <label>模型名称 <input class="input" style="width:100%" id="edit-model" maxlength="256"></label>
+              <label>API Base URL <input class="input" style="width:100%" id="edit-base_url" maxlength="2048"></label>
               <label>新 API Key · 留空保留，填写后以明文写入 config.toml 并优先于环境变量
-                <input class="input" type="password" style="width:100%" id="edit-api_key" autocomplete="new-password">
+                <input class="input" type="password" style="width:100%" id="edit-api_key" maxlength="4096" autocomplete="new-password">
               </label>
               <label>人格提示词 · 20 至 8192 字符
                 <textarea class="textarea" style="width:100%;min-height:220px" id="edit-persona_core"></textarea>
@@ -1223,6 +1225,7 @@
         </details>
         <script>
           (() => {
+            if (document.getElementById('chat-edit').hidden) return;
             const field = id => document.getElementById('edit-' + id);
             const names = ['model', 'base_url', 'persona_core', 'api_key'];
             let revision;
