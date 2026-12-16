@@ -383,6 +383,9 @@ def create_gui_app(
             return HarnessConfig()
         return cfg
 
+    from fish_harness.gui.settings import register_settings
+    register_settings(app, _cfg())
+
     def _secrets() -> list[str]:
         return collect_config_secrets(_cfg())
 
