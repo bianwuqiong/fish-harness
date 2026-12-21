@@ -22,6 +22,7 @@ from fish_harness.engine.conversation import (
     visible_messages,
 )
 from fish_harness.engine.loop import AgentLoop, TurnOutcome
+from fish_harness.engine.recall import RecallIndex
 from fish_harness.engine.surface import (
     estimate_text_tokens,
     format_scheduled_task_trigger,
@@ -33,6 +34,7 @@ from fish_harness.types import (
     InboundEvent,
     SessionEvent,
     SessionKey,
+    SurfaceCompaction,
     TurnTrace,
     strip_internal_tags,
 )
@@ -320,9 +322,17 @@ def evaluate_pre_gate(
     if event.is_sticker_only:
         return PreGateDecision(action="passive_buffer", reason="ambient_sticker_only")
 
-    # Direct text alias mention (e.g. calling the bot's configured nickname in group).
-    text_stripped = event.text.strip()
-    if text_stripped and addressed_by_name(text_stripped, config.alias_names):
+    # Rendered @-names, card titles, face labels and forwarded text aren't
+    # calls to the bot. Only match the actual sender's own text segments.
+    if event.raw_segments:
+        authored = (
+            str(data.get("text") or data.get("content") or "").strip()
+            for seg in event.raw_segments if seg.get("type") in ("text", "markdown")
+            if isinstance(data := seg.get("data"), dict)
+        )
+    else:
+        authored = () if event.mentioned_ids or event.is_forward else (event.text.strip(),)
+    if any(text and addressed_by_name(text, config.alias_names) for text in authored):
         return PreGateDecision(
             action="wake",
             reason="name_mentioned",
@@ -768,6 +778,7 @@ class SessionActor:
         self._ambient_turn_times: deque[float] = deque(maxlen=64)
         self._last_ambient_reply_mono: float | None = None
         self._awaiting_uid: str | None = None
+        self._give_space: dict[str, tuple[str, float]] = {}  # sender -> (request message, expiry)
         self._reconsidering: bool = False
 
         self._active_turn_task: asyncio.Task[None] | None = None
@@ -775,16 +786,23 @@ class SessionActor:
         self._active_cancel_reason: str = ""
         self._active_turn_trigger_reason: str = ""
         self._active_turn_in_round1_llm: bool = False
-        self._active_turn_batch: list[InboundEvent] = []
         self._active_turn_burst: list[InboundEvent] = []
         self._active_turn_passive: list[InboundEvent] = []
         self._active_turn_reasons: list[str] = []
         self._active_turn_speakers: set[str] = set()
         self._active_turn_committed: bool = False
+        self._resuming_read = False
         self._active_turn_started_mono: float | None = None
         self._active_turn_ambient_ts: float | None = None
         self._active_delivery_task: asyncio.Task[None] | None = None
         self._active_delivery_abort: asyncio.Event | None = None
+        load_recalls = getattr(getattr(agent_loop, "event_store", None), "recall_marks", None)
+        self._recalls = RecallIndex(load_recalls(session_key) if load_recalls else ())
+        self._active_history: Sequence[SessionEvent] = ()
+        self._active_spans: Sequence[SurfaceCompaction] = ()
+        self._active_turn_id = ""
+        self._active_quote_ids: set[str] = set()
+        self._awaiting_question_id: str | None = None
         self._first_bubble_shipped: bool = False
         self._last_bot_reply_wall_ts: float | None = None
         self._last_bot_reply_trace_id: str = ""
@@ -794,7 +812,6 @@ class SessionActor:
             tuple[Any, bool | None, asyncio.Future[TurnOutcome], Callable[[], bool] | None]
         ] = deque()
         self._active_turn_is_scheduled: bool = False
-        self._close_cancel_event = asyncio.Event()
 
     @property
     def last_activity_ts(self) -> float:
@@ -870,11 +887,89 @@ class SessionActor:
             is_private=self.session_key.is_private,
         )
 
+    def recall(self, msg_id: str, sender_id: str) -> None:
+        """Apply a verified notice without waking the model or mutating old events."""
+        if self._closed or not msg_id or not sender_id or self._recalls.withdrawn(msg_id, sender_id):
+            return
+        mark = SessionEvent(
+            session_key=self.session_key, kind="system_note", timestamp=self._clock_fn(),
+            payload={"recall": {
+                "msg_id": msg_id, "sender_id": sender_id, "own": sender_id == self.config.bot_qq,
+            }},
+        )
+        index = RecallIndex([mark])
+        if self._give_space.get(sender_id, (None,))[0] == msg_id:
+            self._give_space.pop(sender_id, None)
+        if sender_id == self.config.bot_qq and self._awaiting_question_id == msg_id:
+            self._awaiting_uid = self._awaiting_question_id = None
+
+        def filter_burst(burst: list[InboundEvent], reasons: list[str]) -> bool:
+            changed = False
+            keep, why = [], []
+            for ev, reason in zip(burst, reasons, strict=True):
+                clean = index.filter_inbound(ev)
+                if clean is not ev:
+                    changed = True
+                if clean is None:
+                    continue
+                if clean is not ev and reason == "reply_to_bot":
+                    gate = evaluate_pre_gate(
+                        clean, self.config, ambient_turn_times=self._ambient_turn_times,
+                        last_ambient_reply_mono=self._last_ambient_reply_mono,
+                    )
+                    if gate.action != "wake":
+                        self._passive_buffer.append(clean)
+                        continue
+                    reason = gate.reason
+                keep.append(clean)
+                why.append(reason)
+            burst[:], reasons[:] = keep, why
+            return changed
+
+        self._passive_buffer = deque(
+            (clean for ev in self._passive_buffer if (clean := index.filter_inbound(ev)) is not None),
+            maxlen=self._passive_buffer.maxlen,
+        )
+        if filter_burst(self._pending_burst, self._pending_reasons) and not self._pending_burst:
+            self._reset_debounce()
+
+        affected = filter_burst(self._active_turn_burst, self._active_turn_reasons)
+        if any(index.filter_inbound(ev) is not ev for ev in self._active_turn_passive):
+            affected = True
+            self._active_turn_passive = [
+                clean for ev in self._active_turn_passive if (clean := index.filter_inbound(ev)) is not None
+            ]
+        if (
+            affected or msg_id in self._active_quote_ids or index.affects(self._active_history)
+            or any(msg_id in span.source_msg_ids for span in self._active_spans)
+        ):
+            if self._active_turn_id:
+                mark.payload["recall"]["affected_turn_id"] = self._active_turn_id
+            self._active_cancel_reason = "recalled"
+            if self._active_cancel_event:
+                self._active_cancel_event.set()
+            if self._active_delivery_abort:
+                self._active_delivery_abort.set()
+        self._recalls.add(msg_id, sender_id, own=sender_id == self.config.bot_qq,
+                          turn_id=mark.payload["recall"].get("affected_turn_id"))
+        self.agent_loop.event_store.append(mark)
+
+    def _remember_history(
+        self, events: Sequence[SessionEvent], turn_id: str, spans: Sequence[SurfaceCompaction]
+    ) -> None:
+        self._active_spans = spans
+        self._active_history = events
+        self._active_turn_id = turn_id
+
     def enqueue(self, event: InboundEvent) -> PreGateDecision:
         """Accept an inbound event into SQ, run zero-LLM Pre-Gate, and handle debounce/steering."""
         if self._closed:
             return PreGateDecision(action="ignore", reason="actor_closed")
 
+        live_event = self._recalls.filter_inbound(event)
+        if live_event is None:
+            return PreGateDecision(action="ignore", reason="recalled_message")
+        event = live_event
         now_wall = self._clock_fn()
         now_mono = time.monotonic()
         self._last_activity_ts = now_wall
@@ -892,6 +987,16 @@ class SessionActor:
             now_mono=now_mono,
             last_ambient_reply_mono=self._last_ambient_reply_mono,
         )
+
+        if event.sender_id in self._give_space:
+            _, until = self._give_space[event.sender_id]
+            if now_mono >= until or (
+                decision.reason in ("at_bot", "reply_to_bot", "name_mentioned", "owner_at_while_paused")
+                and not self._is_stale_event(event, now_wall)
+            ):
+                self._give_space.pop(event.sender_id)
+            elif decision.reason in ("ambient_human_group", "human_group_photo", "ambient_post_reply_cooldown"):
+                decision = PreGateDecision(action="passive_buffer", reason="speaker_requested_space")
 
         # Never override a quota, a pause, a peer block, or an explicit reply to someone else.
         # A delivered question grants one wake opportunity, not a recurring exemption.
@@ -914,7 +1019,9 @@ class SessionActor:
                     debounce_s=self.config.debounce_group_seconds,
                     counts_towards_ambient_budget=True,
                 )
-            self._awaiting_uid = None
+            # A side conversation with a different member doesn't answer us.
+            if not (event.mentioned_ids or event.quote) or event.mentions_bot or decision.reason == "reply_to_bot":
+                self._awaiting_uid = self._awaiting_question_id = None
 
         if decision.action == "ignore":
             self._emit_gate_telemetry(
@@ -964,7 +1071,9 @@ class SessionActor:
         is_direct_over_ambient_cancel = (
             self._active_turn_trigger_reason == "ambient_human_group"
             and decision.reason in ("at_bot", "reply_to_bot", "owner_at_while_paused")
-            and not self._active_turn_committed
+            # A resumed read has persisted input, but its first model call
+            # can still yield without running a write or requeuing that input.
+            and (not self._active_turn_committed or self._resuming_read)
             and self._active_turn_in_round1_llm
         )
         is_ambient_supersede_cancel = (
@@ -976,26 +1085,30 @@ class SessionActor:
             and event.sender_role in ("human", "owner")
         )
 
-        if not self._active_turn_is_scheduled:
-            if turn_running and self._active_cancel_event is not None:
+        if not self._active_turn_is_scheduled and self._active_cancel_reason != "recalled":
+            if (
+                turn_running and self._active_cancel_event is not None
+                and self._active_cancel_reason != "direct_preempt_ambient"
+            ):
                 turn_elapsed = (
                     (now_mono - self._active_turn_started_mono)
                     if self._active_turn_started_mono is not None
                     else 0.0
                 )
-                if same_speaker_followup:
+                if is_direct_over_ambient_cancel:
+                    # A direct request wins over ordinary follow-ups, regardless
+                    # of speaker or grace window. Recall still takes precedence.
+                    self._active_cancel_reason = "direct_preempt_ambient"
+                    self._active_cancel_event.set()
+                elif same_speaker_followup:
                     can_preempt = not self._active_turn_committed and (
-                        turn_elapsed <= self._preempt_grace_window_s
-                        or is_ambient_supersede_cancel
-                        or is_direct_over_ambient_cancel
+                        turn_elapsed <= self._preempt_grace_window_s or is_ambient_supersede_cancel
                     )
                     if can_preempt:
                         # Signal cooperative cancellation; _run_turn_and_dispatch_eq rolls back
                         # uncommitted burst + passive_buffer only if Round 1 did not commit.
                         if turn_elapsed <= self._preempt_grace_window_s:
                             self._active_cancel_reason = "same_speaker_preempt"
-                        elif is_direct_over_ambient_cancel:
-                            self._active_cancel_reason = "direct_preempt_ambient"
                         else:
                             self._active_cancel_reason = "ambient_supersede"
                         self._active_cancel_event.set()
@@ -1020,15 +1133,12 @@ class SessionActor:
                                 "same_speaker": True,
                             },
                         )
-                elif is_direct_over_ambient_cancel:
-                    self._active_cancel_reason = "direct_preempt_ambient"
-                    self._active_cancel_event.set()
                 elif is_ambient_supersede_cancel:
                     self._active_cancel_reason = "ambient_supersede"
                     self._active_cancel_event.set()
             elif eq_running and same_speaker_followup and self._active_delivery_abort is not None:
                 # Abort unsent bubbles in EQ; Turn 1 already committed inbound_batch,
-                # so never re-merge _active_turn_batch into _pending_burst.
+                # so never re-merge _active_turn_burst into _pending_burst.
                 self._active_delivery_abort.set()
 
         self._pending_burst.append(event)
@@ -1049,6 +1159,35 @@ class SessionActor:
         )
         self._schedule_debounce(wait_s)
         return decision
+
+    def _pause_interjections(self, sender: str, source_id: str) -> None:
+        """Respect the speaker without silencing anyone or cancelling their existing reminders."""
+        now = time.monotonic()
+        self._give_space = {uid: entry for uid, entry in self._give_space.items() if entry[1] > now}
+        self._give_space[sender] = (source_id, now + 300)
+        if self._awaiting_uid == sender:
+            self._awaiting_uid = self._awaiting_question_id = None
+
+        # The speaker can already have continued during inference. Preserve
+        # chronological order and resume on a later explicit call in the same burst.
+        keep, reasons = [], []
+        for ev, reason in zip(self._pending_burst, self._pending_reasons, strict=True):
+            if ev.sender_id == sender and sender in self._give_space:
+                if reason in ("ambient_human_group", "human_group_photo", "answer_to_fish"):
+                    self._passive_buffer.append(ev)
+                    continue
+                self._give_space.pop(sender)
+            keep.append(ev)
+            reasons.append(reason)
+        self._pending_burst, self._pending_reasons = keep, reasons
+        if not keep:
+            self._reset_debounce()
+
+    def _reset_debounce(self) -> None:
+        if self._debounce_handle:
+            self._debounce_handle.cancel()
+            self._debounce_handle = None
+        self._burst_started_mono = self._pending_fire_at_mono = None
 
     def _schedule_debounce(self, wait_s: float) -> None:
         if self._debounce_handle is not None:
@@ -1080,7 +1219,7 @@ class SessionActor:
         self._active_turn_committed = False
         self._active_turn_started_mono = time.monotonic()
         self._active_turn_ambient_ts = None
-        self._active_cancel_event = None
+        self._active_cancel_event = asyncio.Event()
         self._first_bubble_shipped = False
         self._active_turn_task = asyncio.create_task(
             self._run_scheduled_task_turn(task, dry_run_override, fut, is_current)
@@ -1120,6 +1259,18 @@ class SessionActor:
         wait_s = max(0.0, (self._pending_fire_at_mono or now_mono) - now_mono)
         self._schedule_debounce(wait_s)
 
+    def _set_active_trigger(self, reason: str) -> None:
+        """Keep the actor and its budget aligned with the surviving messages."""
+        self._active_turn_trigger_reason = reason
+        self._active_turn_speakers = {
+            ev.sender_id for ev in self._active_turn_burst if ev.sender_role != "peer_bot"
+        }
+        if reason not in ("ambient_human_group", "answer_to_fish"):
+            self._refund_ambient_ts()
+        elif self._active_turn_ambient_ts is None:
+            self._active_turn_ambient_ts = time.monotonic()
+            self._ambient_turn_times.append(self._active_turn_ambient_ts)
+
     def _refund_ambient_ts(self) -> None:
         target = self._active_turn_ambient_ts
         self._active_turn_ambient_ts = None
@@ -1133,7 +1284,10 @@ class SessionActor:
                 break
 
     def _clear_turn_context(self) -> None:
-        self._active_turn_batch = []
+        self._active_history = ()
+        self._active_spans = ()
+        self._active_turn_id = ""
+        self._active_quote_ids.clear()
         self._active_turn_burst = []
         self._active_turn_passive = []
         self._active_turn_reasons = []
@@ -1141,6 +1295,7 @@ class SessionActor:
         self._active_cancel_reason = ""
         self._active_turn_in_round1_llm = False
         self._active_turn_committed = False
+        self._resuming_read = False
         self._active_turn_started_mono = None
         self._active_turn_ambient_ts = None
 
@@ -1217,21 +1372,14 @@ class SessionActor:
 
         trigger_reason = pick_highest_priority_reason(reasons)
         now_mono = time.monotonic()
-        self._active_turn_batch = list(burst)
         self._active_turn_burst = burst
         self._active_turn_passive = passive_context
         self._active_turn_reasons = reasons
-        self._active_turn_trigger_reason = trigger_reason
+        self._set_active_trigger(trigger_reason)
         self._active_cancel_reason = ""
         self._active_turn_in_round1_llm = False
-        self._active_turn_speakers = {ev.sender_id for ev in burst if ev.sender_role != "peer_bot"}
         self._active_turn_committed = False
         self._active_turn_started_mono = now_mono
-        if trigger_reason in ("ambient_human_group", "answer_to_fish"):
-            self._ambient_turn_times.append(now_mono)
-            self._active_turn_ambient_ts = now_mono
-        else:
-            self._active_turn_ambient_ts = None
 
         cancel_event = asyncio.Event()
         self._active_cancel_event = cancel_event
@@ -1261,6 +1409,10 @@ class SessionActor:
             "cancel_event": cancel_event,
             "peer_bot_msg_ids": set(self._known_peer_bot_msg_ids),
         }
+        if _supports_kwarg(self.agent_loop.run_turn, "on_history_loaded"):
+            run_kwargs["on_history_loaded"] = self._remember_history
+        if _supports_kwarg(self.agent_loop.run_turn, "recall_index"):
+            run_kwargs["recall_index"] = self._recalls
         if _supports_kwarg(self.agent_loop.run_turn, "on_inbound_committed"):
             run_kwargs["on_inbound_committed"] = _mark_committed
         if _supports_kwarg(self.agent_loop.run_turn, "cancel_reason_getter"):
@@ -1269,12 +1421,8 @@ class SessionActor:
             run_kwargs["on_llm_call_state"] = _set_round1_llm
         # Only yield an unsolicited turn to a burst which will already run.
         # Passive messages (including other bots) cannot force another model call.
-        if (
-            trigger_reason == "ambient_human_group"
-            and not self._reconsidering
-            and _supports_kwarg(self.agent_loop.run_turn, "has_pending_human")
-        ):
-            run_kwargs["has_pending_human"] = lambda: any(
+        if not self._reconsidering and _supports_kwarg(self.agent_loop.run_turn, "has_pending_human"):
+            run_kwargs["has_pending_human"] = lambda: trigger_reason == "ambient_human_group" and any(
                 ev.sender_role in ("human", "owner") and not separate_thread(ev, self._active_turn_burst)
                 for ev in self._pending_burst
             )
@@ -1285,6 +1433,26 @@ class SessionActor:
                 batch,
                 **run_kwargs,
             )
+            if (
+                outcome.preempted and self._active_cancel_reason == "recalled"
+                and outcome.inbound_committed and not outcome.write_started and self._active_turn_burst
+                and not self._closed and _supports_kwarg(self.agent_loop.run_turn, "record_inbound_event")
+            ):
+                # A completed read already committed the input. Resume once
+                # against the revised history, without replaying writes or
+                # appending the surviving human messages a second time.
+                cancel_event = asyncio.Event()
+                self._active_cancel_event = cancel_event
+                self._active_cancel_reason = ""
+                trigger_reason = pick_highest_priority_reason(self._active_turn_reasons)
+                self._set_active_trigger(trigger_reason)
+                self._resuming_read = True
+                run_kwargs.update(cancel_event=cancel_event, record_inbound_event=False, trigger_reason=trigger_reason)
+                # On a resume error the finally block must still flush queued input.
+                outcome = None
+                outcome = await self.agent_loop.run_turn(
+                    self.session_key, list(self._active_turn_burst), **run_kwargs,
+                )
         except Exception:
             logger.exception(
                 "Unhandled error in turn execution for %s (trigger=%s)",
@@ -1302,7 +1470,7 @@ class SessionActor:
             if outcome is None:
                 self._schedule_pending_flush()
 
-        if outcome.preempted:
+        if outcome.preempted or self._active_cancel_reason == "recalled":
             cancel_reason = self._active_cancel_reason
             self._refund_ambient_ts()
             if not outcome.inbound_committed:
@@ -1326,6 +1494,12 @@ class SessionActor:
             self._refund_ambient_ts()
 
         if not outcome.bubbles:
+            pause = (outcome.terminal_payload or {}).get("give_space")
+            if (
+                pause and outcome.action_taken == "stay_silent" and self.session_key.is_group
+                and not outcome.trace.shadow_mode and self.config.outbound_enabled
+            ):
+                self._pause_interjections(*pause)
             self._clear_turn_context()
             self._active_turn_speakers.clear()
             if self._on_turn_finished is not None:
@@ -1341,10 +1515,10 @@ class SessionActor:
             self._schedule_pending_flush()
             return
 
-        # Inbound batch is already committed cleanly before EQ begins; retain only
-        # _active_turn_speakers until EQ completes so same-speaker abort still works.
+        # Keep the source batch through EQ so a recall can stop unsent bubbles.
         self._active_turn_committed = True
 
+        self._active_quote_ids = {b.quote_msg_id for b in outcome.bubbles if b.quote_msg_id}
         abort_ev = asyncio.Event()
         self._active_delivery_abort = abort_ev
         self._active_delivery_task = asyncio.create_task(
@@ -1408,14 +1582,20 @@ class SessionActor:
         try:
             ensure_current()
             try:
+                hooks = {}
+                if _supports_kwarg(self.agent_loop.run_turn, "on_history_loaded"):
+                    hooks["on_history_loaded"] = self._remember_history
+                if _supports_kwarg(self.agent_loop.run_turn, "cancel_reason_getter"):
+                    hooks["cancel_reason_getter"] = lambda: self._active_cancel_reason
                 outcome = await self.agent_loop.run_turn(
                     self.session_key,
                     [trigger_event],
                     trigger_reason="scheduled_task",
-                    cancel_event=self._close_cancel_event,
+                    cancel_event=self._active_cancel_event,
                     outbound_enabled=effective_outbound,
                     peer_bot_msg_ids=set(self._known_peer_bot_msg_ids),
                     dry_run=effective_dry_run,
+                    **hooks,
                 )
             except Exception as exc:
                 turn_exc = exc
@@ -1442,7 +1622,14 @@ class SessionActor:
                 and outcome.action_taken != "stay_silent"
             )
 
-            if fallback_enabled and (has_error or missing_bubbles):
+            if self._closed:
+                raise asyncio.CancelledError()
+            if fallback_enabled and (has_error or missing_bubbles or self._active_cancel_reason == "recalled"):
+                # Use only the independent scheduled content after a recall.
+                self._active_history = ()
+                self._active_spans = ()
+                self._active_turn_id = ""
+                self._active_cancel_event = asyncio.Event()
                 reminder_body = str(
                     getattr(task, "reminder_text", "") or getattr(task, "title", "") or "时间到了"
                 ).strip()
@@ -1563,9 +1750,10 @@ class SessionActor:
             delivery: DeliveryOutcome | None = None
             if outcome.bubbles:
                 ensure_current()
+                self._active_quote_ids = {b.quote_msg_id for b in outcome.bubbles if b.quote_msg_id}
                 deliver_kwargs: dict[str, Any] = {
                     "outbound_enabled": effective_outbound and self.config.outbound_enabled and not outcome.trace.shadow_mode,
-                    "abort_event": self._close_cancel_event,
+                    "abort_event": self._active_cancel_event,
                     "on_first_shipped": lambda: setattr(self, "_first_bubble_shipped", True),
                 }
                 if is_current and _supports_kwarg(self.delivery_worker.deliver, "is_current"):
@@ -1598,6 +1786,7 @@ class SessionActor:
                 raise
         finally:
             self._active_turn_task = None
+            self._active_cancel_event = None
             self._active_turn_is_scheduled = False
             self._clear_turn_context()
             self._active_turn_speakers.clear()
@@ -1610,19 +1799,27 @@ class SessionActor:
     ) -> None:
         """Persist receipts, telemetry, trace bus updates, and invoke on_turn_finished."""
         outcome.trace.bubbles_delivered = [r.model_dump() for r in delivery.receipts]
-        sent = visible_messages(outcome.bubbles, delivery.receipts)
+        sent = [
+            item for item in visible_messages(outcome.bubbles, delivery.receipts)
+            if not self._recalls.own_withdrawn(item.get("msg_id") or "")
+        ]
         if any(r.status in ("sent", "dry_run") for r in delivery.receipts):
-            self._awaiting_uid = None
-            if outcome.trace.trigger_reason in ("ambient_human_group", "answer_to_fish"):
+            self._awaiting_uid = self._awaiting_question_id = None
+            trigger = outcome.trace.trigger_reason
+            if trigger in ("ambient_human_group", "answer_to_fish"):
                 self._last_ambient_reply_mono = time.monotonic()
-                if (
-                    sent and outcome.trace.trigger_reason == "ambient_human_group"
-                    and delivery.mode == "normal" and not delivery.aborted
-                    and delivery.receipts[-1].status == "sent" and not outcome.trace.shadow_mode
-                ):
-                    self._awaiting_uid = question_recipient(
-                        self._active_turn_burst, sent, (outcome.terminal_payload or {}).get("await_reply_to")
-                    )
+            # A directly addressed question can take over an earlier ambient
+            # cooldown. Never chain exemptions off an answer_to_fish wake.
+            if (
+                self.session_key.is_group and sent
+                and trigger in ("ambient_human_group", "at_bot", "name_mentioned", "reply_to_bot")
+                and delivery.mode == "normal" and not delivery.aborted
+                and delivery.receipts[-1].status == "sent" and not outcome.trace.shadow_mode
+            ):
+                self._awaiting_uid = question_recipient(
+                    self._active_turn_burst, sent, (outcome.terminal_payload or {}).get("await_reply_to")
+                )
+                self._awaiting_question_id = sent[-1].get("msg_id")
         if sent:
             self._last_bot_reply_wall_ts = time.time()
             self._last_bot_reply_trace_id = outcome.trace.trace_id
@@ -1782,7 +1979,6 @@ class SessionActor:
 
     async def close(self) -> None:
         self._closed = True
-        self._close_cancel_event.set()
         if self._debounce_handle is not None:
             self._debounce_handle.cancel()
             self._debounce_handle = None
