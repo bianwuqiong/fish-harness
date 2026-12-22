@@ -44,6 +44,33 @@ AUTHORITY_WEIGHT = {
     "unverified_chatter": 0.75,
 }
 _FTS_STRIP_RE = re.compile(r"[^\w\u3400-\u9fff]+")
+_SINGLE_VALUE_MUTABLE_FACT_KEYS = frozenset(
+    {
+        "sleep_habit",
+        "schedule_or_exam",
+        "current_status",
+        "current_project",
+        "location",
+        "travel_plan",
+    }
+)
+
+
+def _normalize_dedup_text(text: str) -> str:
+    return _FTS_STRIP_RE.sub("", text.lower())
+
+
+def _char_bigram_jaccard(a: str, b: str) -> float:
+    norm_a = _normalize_dedup_text(a)
+    norm_b = _normalize_dedup_text(b)
+    if len(norm_a) < 2 or len(norm_b) < 2:
+        return 0.0
+    bigrams_a = {norm_a[i : i + 2] for i in range(len(norm_a) - 1)}
+    bigrams_b = {norm_b[i : i + 2] for i in range(len(norm_b) - 1)}
+    union = bigrams_a | bigrams_b
+    if not union:
+        return 0.0
+    return len(bigrams_a & bigrams_b) / len(union)
 
 
 class EmbeddingClientProtocol(Protocol):
@@ -565,6 +592,7 @@ class MemoryEngine:
         metadata: dict[str, Any] | None = None,
         vector: Sequence[float] | None = None,
         entry_id: str | None = None,
+        dedup_sleep_time: bool = False,
     ) -> dict[str, Any]:
         """Insert or update a bi-temporal memory entry with an optional dense embedding vector."""
         clean_content = str(content or "").strip()
@@ -574,12 +602,63 @@ class MemoryEngine:
         sk = _canon_session_str(session_key) if session_key else ""
         pid = str(person_id or "").strip()
         sid = str(scope_id or sk or pid).strip()
+        clean_fact_key = str(fact_key or "")
+        clean_source = str(source or "harness")
+        clean_norm = clean_content.lower()
         now = time.time()
         eid = entry_id or f"mem_{uuid.uuid4().hex[:16]}"
+        eff_confidence = float(confidence)
+        deduped = False
+        superseded_count = 0
         v_from = float(valid_from) if valid_from is not None else now
         v_to = float(valid_to) if valid_to is not None else None
 
         with self.db.transaction() as conn:
+            if dedup_sleep_time and clean_source == "sleep_time" and entry_id is None:
+                existing_rows = conn.execute(
+                    """
+                    SELECT entry_id, fact_key, content, normalized_content, confidence
+                    FROM memory_entries
+                    WHERE session_key = ? AND person_id = ? AND source = 'sleep_time'
+                      AND is_retracted = 0 AND valid_to IS NULL
+                    ORDER BY updated_at DESC, created_at DESC
+                    """,
+                    (sk, pid),
+                ).fetchall()
+                new_compact = _normalize_dedup_text(clean_content)
+                new_digits = re.findall(r"\d+", clean_content)
+                matched_row = None
+                for row in existing_rows:
+                    old_content = str(row["content"] or "")
+                    old_norm = str(row["normalized_content"] or old_content.lower())
+                    if old_norm == clean_norm:
+                        matched_row = row
+                        break
+                    old_compact = _normalize_dedup_text(old_content)
+                    if (
+                        len(old_compact) >= 10
+                        and len(new_compact) >= 10
+                        and _char_bigram_jaccard(old_compact, new_compact) >= 0.82
+                        and re.findall(r"\d+", old_content) == new_digits
+                    ):
+                        matched_row = row
+                        break
+                if matched_row is not None:
+                    eid = str(matched_row["entry_id"])
+                    old_conf = float(matched_row["confidence"]) if matched_row["confidence"] is not None else 0.0
+                    eff_confidence = max(old_conf, float(confidence))
+                    deduped = True
+                elif pid != "" and clean_fact_key in _SINGLE_VALUE_MUTABLE_FACT_KEYS:
+                    for row in existing_rows:
+                        if str(row["fact_key"] or "") == clean_fact_key:
+                            old_eid = str(row["entry_id"])
+                            conn.execute(
+                                "UPDATE memory_entries SET valid_to = ?, updated_at = ? WHERE entry_id = ?",
+                                (now, now, old_eid),
+                            )
+                            conn.execute("DELETE FROM memory_fts WHERE entry_id = ?", (old_eid,))
+                            superseded_count += 1
+
             conn.execute(
                 """
                 INSERT INTO memory_entries (
@@ -610,22 +689,22 @@ class MemoryEngine:
                     pid,
                     str(scope_type or "chat"),
                     sid,
-                    str(fact_key or ""),
+                    clean_fact_key,
                     clean_content,
-                    clean_content.lower(),
+                    clean_norm,
                     auth,
                     str(stability or "stable"),
-                    float(confidence),
+                    eff_confidence,
                     v_from,
                     v_to,
                     now,
                     now,
-                    str(source or "harness"),
+                    clean_source,
                     json.dumps(metadata or {}, ensure_ascii=False, default=str),
                 ),
             )
             conn.execute("DELETE FROM memory_fts WHERE entry_id = ?", (eid,))
-            fts_text = f"{fact_key} {clean_content}".strip()
+            fts_text = f"{clean_fact_key} {clean_content}".strip()
             conn.execute(
                 """
                 INSERT INTO memory_fts (entry_id, session_key, person_id, authority, content, tokens)
@@ -651,7 +730,7 @@ class MemoryEngine:
                         (eid, int(arr.shape[0]), self.embedding_model, arr.astype("<f4").tobytes(), now),
                     )
         # Reusing an ID can move or restore a retained vector without replacing it.
-        if vector is not None or entry_id is not None:
+        if vector is not None or entry_id is not None or deduped or superseded_count > 0:
             self._vector_cache.invalidate()
         return {
             "ok": True,
@@ -662,6 +741,8 @@ class MemoryEngine:
             "content": clean_content,
             "valid_from": v_from,
             "valid_to": v_to,
+            "deduped": deduped,
+            "superseded_count": superseded_count,
         }
 
     async def upsert_fact_async(
@@ -670,6 +751,7 @@ class MemoryEngine:
         content: str,
         embed: bool = True,
         lane: str = "background",
+        dedup_sleep_time: bool = False,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Async variant that optionally computes an embedding vector via the configured client."""
@@ -679,7 +761,12 @@ class MemoryEngine:
                 vec = await self.embedding_client.embed_one(content, lane=lane)
             except Exception:
                 vec = None
-        return self.upsert_fact(content=content, vector=vec, **kwargs)
+        return self.upsert_fact(
+            content=content,
+            vector=vec,
+            dedup_sleep_time=dedup_sleep_time,
+            **kwargs,
+        )
 
     def retract_entry(
         self,
@@ -1066,6 +1153,22 @@ class MemoryEngine:
             (sk, person_id),
         ).fetchone()
         return self._hydrate_profile_row(row, now=time.time(), sk=sk) if row else None
+
+    def list_session_profiles(self, session_key: SessionKey | str) -> list[dict[str, Any]]:
+        """List all hydrated profiles strictly scoped to one session."""
+        sk = SessionKey.parse(session_key).canonical
+        now = time.time()
+        rows = self.db.connect().execute(
+            """
+            SELECT sp.*, p.platform, p.user_id
+            FROM session_person_profiles sp
+            JOIN person_profiles p ON p.person_id = sp.person_id
+            WHERE sp.session_key = ?
+            ORDER BY sp.updated_at DESC
+            """,
+            (sk,),
+        ).fetchall()
+        return [self._hydrate_profile_row(row, now=now, sk=sk) for row in rows]
 
     def upsert_person_profile(
         self,
